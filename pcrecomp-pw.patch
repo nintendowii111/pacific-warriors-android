@@ -1,0 +1,406 @@
+diff --git a/runtime/win32hle/d3d.c b/runtime/win32hle/d3d.c
+index e92f196..9329aab 100644
+--- a/runtime/win32hle/d3d.c
++++ b/runtime/win32hle/d3d.c
+@@ -32,6 +32,7 @@ static int trace(void) { if (g_trace < 0) g_trace = getenv("HLE_D3DTRACE") != NU
+ 
+ static uint32_t g_vt_d3d, g_vt_dev, g_vt_vp, g_vt_tex, g_vt_mat, g_vt_vb, g_vt_light;
+ static uint32_t g_d3d;                                   /* the one IDirect3D3 */
++static uint32_t g_vt_d3d2, g_vt_dev2, g_d3d2;            /* DirectX 5's IDirect3D2 and its device */
+ 
+ /* The renderer: a GPU's (d3d_gpu.h), else the software rasteriser. */
+ const d3d_gpu_t *hle_d3d_gpu;
+@@ -53,7 +54,7 @@ typedef struct {
+     uint32_t tex[2];                                     /* IDirect3DTexture2 objects */
+     uint32_t viewport;                                   /* current IDirect3DViewport3 */
+     float world[16], view[16], proj[16];
+-    int scene;
++    int scene, ver;                                      /* ver: 2 or 3, the interface */
+     uint32_t prims, tris;
+ } d3ddev_t;
+ typedef struct {
+@@ -62,7 +63,7 @@ typedef struct {
+     float cx, cy, cw, ch, minz, maxz;                    /* the clip volume (D3DVIEWPORT2) */
+     uint32_t background;                                 /* a material handle */
+ } vp_t;
+-typedef struct { uint32_t self, surface; } tex_t;
++typedef struct { uint32_t self, surface, handled; } tex_t;   /* handled: GetHandle gave it out */
+ typedef struct { uint32_t self; float diffuse[4]; } mat_t;
+ typedef struct { uint32_t self, fvf, count, size; uint8_t *data; } vb_t;
+ 
+@@ -273,7 +274,10 @@ static void d3_EvictManagedTextures(void) { RET(D3D_OK, 1); }
+ static uint32_t g_tex_surf[MAX_TEX], g_tex_obj[MAX_TEX];
+ static int g_ntex;
+ static uint32_t texture_for(uint32_t surface) {
+-    for (int i = 0; i < g_ntex; i++) if (g_tex_surf[i] == surface) { MEM32(g_tex_obj[i] + 4)++; return g_tex_obj[i]; }
++    for (int i = 0; i < g_ntex; i++) if (g_tex_surf[i] == surface) {
++        if (!MEM32(g_tex_obj[i] + 4)++) MEM32(surface + 4)++;   /* kept for its handle: hold the surface again */
++        return g_tex_obj[i];
++    }
+     tex_t *t = (tex_t *)hle_alloc(sizeof *t);
+     t->surface = surface;
+     uint32_t o = new_obj(g_vt_tex, hle_va(t));
+@@ -283,8 +287,13 @@ static uint32_t texture_for(uint32_t surface) {
+     return o;
+ }
+ static void tx_Release(void) {
+-    uint32_t self = A32(0), n = --MEM32(self + 4);
+-    if (!n) {
++    uint32_t self = A32(0), n = MEM32(self + 4) ? --MEM32(self + 4) : 0;
++    /* A DirectX 5 game takes the handle, releases the interface and draws with
++     * the handle for as long as the surface lives: such an object stays. */
++    if (!n && TEX(self)->handled) {
++        uint32_t s = TEX(self)->surface;
++        if (MEM32(s + 4) > 1) MEM32(s + 4)--;
++    } else if (!n) {
+         tex_t *t = TEX(self);
+         for (int i = 0; i < g_ntex; i++) if (g_tex_obj[i] == self) { g_tex_obj[i] = g_tex_obj[--g_ntex]; g_tex_surf[i] = g_tex_surf[g_ntex]; break; }
+         uint32_t s = t->surface;
+@@ -304,7 +313,11 @@ static void tx_QueryInterface(void) {                    /* the texture, or the
+     MEM32(A32(2)) = 0;
+     RET(E_NOINTERFACE, 3);
+ }
+-static void tx_GetHandle(void) { if (A32(2)) MEM32(A32(2)) = A32(0); RET(D3D_OK, 3); }   /* the handle is the object */
++static void tx_GetHandle(void) {                         /* the handle is the object */
++    TEX(A32(0))->handled = 1;
++    if (A32(2)) MEM32(A32(2)) = A32(0);
++    RET(D3D_OK, 3);
++}
+ static void tx_PaletteChanged(void) { RET(D3D_OK, 3); }
+ static void tx_Load(void) {                              /* (this, source texture): copy its pixels, every level */
+     flush();
+@@ -520,6 +533,9 @@ static void dv_SetRenderState(void) {
+     uint32_t s = A32(1), v = A32(2);
+     if (s < NRS) d->rs[s] = v;
+     if (s == 1) d->tex[0] = v;                           /* TEXTUREHANDLE: the texture object */
++    if (s == 3) d->tss[0][13] = d->tss[0][14] = v;       /* TEXTUREADDRESS */
++    if (s == 44) d->tss[0][13] = v;                      /* TEXTUREADDRESSU */
++    if (s == 45) d->tss[0][14] = v;                      /* TEXTUREADDRESSV */
+     if (s == 21) {                                       /* TEXTUREMAPBLEND, as stage 0's operations */
+         uint32_t *t = d->tss[0];
+         switch (v) {
+@@ -737,6 +753,69 @@ static void dv_Vertex(void) {
+ }
+ static void dv_End(void) { draw(DEV(A32(0)), g_imm_type, g_imm_fvf, g_imm, g_imm_n, NULL, 0); RET(D3D_OK, 2); }
+ 
++/* ---- DirectX 5: IDirect3D2 and IDirect3DDevice2 ----
++ * The same device underneath. What differs: CreateDevice takes no outer
++ * unknown, a vertex is one of three fixed D3DVERTEXTYPEs instead of an FVF,
++ * and texture formats are enumerated as whole surface descriptions. */
++static void d2_QueryInterface(void) {
++    uint32_t d1 = MEM32(A32(1));
++    if (d1 == 0 || d1 == 0x6AAE1EC1u) { MEM32(A32(2)) = A32(0); MEM32(A32(0) + 4)++; RET(D3D_OK, 3); }
++    MEM32(A32(2)) = 0;
++    RET(E_NOINTERFACE, 3);
++}
++static void d2_CreateDevice(void) {                      /* (this, guid, surface, &device) */
++    d3ddev_t *d = (d3ddev_t *)hle_alloc(sizeof *d);
++    dev_reset(d);
++    d->ver = 2;
++    d->target = A32(2);
++    if (A32(2)) MEM32(A32(2) + 4)++;
++    surf_t *t = hle_dd_surf(A32(2));
++    if (t && !t->zbuf) d->rs[7] = 0;
++    uint32_t o = new_obj(g_vt_dev2, hle_va(d));
++    d->self = o;
++    if (!hle_d3d_gpu) hle_dd_access_hook = d3d_raster_flush;
++    fprintf(stderr, "[d3d] CreateDevice (2) %dx%d%s\n", t ? t->w : 0, t ? t->h : 0, t && t->zbuf ? " with a z-buffer" : "");
++    MEM32(A32(3)) = o;
++    RET(D3D_OK, 4);
++}
++static void dv2_QueryInterface(void) {
++    uint32_t d1 = MEM32(A32(1));
++    if (d1 == 0 || d1 == 0x93281501u) { MEM32(A32(2)) = A32(0); MEM32(A32(0) + 4)++; RET(D3D_OK, 3); }
++    MEM32(A32(2)) = 0;
++    RET(E_NOINTERFACE, 3);
++}
++static void dv2_GetDirect3D(void) { MEM32(A32(1)) = g_d3d2; MEM32(g_d3d2 + 4)++; RET(D3D_OK, 2); }
++static void dv2_EnumTextureFormats(void) {               /* (this, callback(DDSURFACEDESC*, ctx), ctx) */
++    static const uint32_t f[][6] = {
++        { 0x40, 16, 0xF800, 0x07E0, 0x001F, 0 },
++        { 0x41, 16, 0x7C00, 0x03E0, 0x001F, 0x8000 },
++        { 0x41, 16, 0x0F00, 0x00F0, 0x000F, 0xF000 },
++    };
++    uint32_t mark = hle_scratch_mark(), sd = hle_scratch(108);
++    for (int i = 0; i < 3; i++) {
++        memset(hle_ptr(sd), 0, 108);
++        MEM32(sd) = 108, MEM32(sd + 4) = 0x1001u;        /* DDSD_CAPS | DDSD_PIXELFORMAT */
++        put_pixfmt(sd + 72, f[i][0], (int)f[i][1], f[i][2], f[i][3], f[i][4], f[i][5]);
++        MEM32(sd + 104) = 0x1000u;                       /* DDSCAPS_TEXTURE */
++        uint32_t a[2] = { sd, A32(2) };
++        if (!hle_call_guest(A32(1), 2, a)) break;
++    }
++    hle_scratch_release(mark);
++    RET(D3D_OK, 3);
++}
++static uint32_t fvf_of(uint32_t vertextype) {            /* D3DVT_VERTEX, LVERTEX, TLVERTEX */
++    return vertextype == 1 ? 0x112u : vertextype == 2 ? 0x1E2u : vertextype == 3 ? 0x1C4u : 0;
++}
++static void dv2_DrawPrimitive(void) {                    /* (this, type, vertextype, verts, count, flags) */
++    draw(DEV(A32(0)), A32(1), fvf_of(A32(2)), (const uint8_t *)APTR(3), A32(4), NULL, 0);
++    RET(D3D_OK, 6);
++}
++static void dv2_DrawIndexedPrimitive(void) {
++    draw(DEV(A32(0)), A32(1), fvf_of(A32(2)), (const uint8_t *)APTR(3), A32(4), (const uint16_t *)APTR(5), A32(6));
++    RET(D3D_OK, 8);
++}
++static void dv2_Begin(void) { g_imm_type = A32(1), g_imm_fvf = fvf_of(A32(2)), g_imm_n = 0; RET(D3D_OK, 4); }
++
+ /* ---- vertex buffers ---- */
+ static void vb_Release(void) {
+     uint32_t self = A32(0), n = --MEM32(self + 4);
+@@ -798,6 +877,35 @@ static void vtables(void) {
+         { "IDirect3DDevice3::GetTextureStageState", dv_GetTextureStageState },
+         { "IDirect3DDevice3::SetTextureStageState", dv_SetTextureStageState },
+         { "IDirect3DDevice3::ValidateDevice", dv_ValidateDevice }, { 0, 0 } };
++    static const win32hle_shim d2[] = {
++        { "IDirect3D2::QueryInterface", d2_QueryInterface }, { "IDirect3D2::AddRef", hle_com_AddRef },
++        { "IDirect3D2::Release", d3_Release }, { "IDirect3D2::EnumDevices", d3_EnumDevices },
++        { "IDirect3D2::CreateLight", d3_CreateLight }, { "IDirect3D2::CreateMaterial", d3_CreateMaterial },
++        { "IDirect3D2::CreateViewport", d3_CreateViewport }, { "IDirect3D2::FindDevice", d3_FindDevice },
++        { "IDirect3D2::CreateDevice", d2_CreateDevice }, { 0, 0 } };
++    static const win32hle_shim dv2[] = {
++        { "IDirect3DDevice2::QueryInterface", dv2_QueryInterface }, { "IDirect3DDevice2::AddRef", hle_com_AddRef },
++        { "IDirect3DDevice2::Release", dv_Release }, { "IDirect3DDevice2::GetCaps", dv_GetCaps },
++        { "IDirect3DDevice2::SwapTextureHandles", ok3 },
++        { "IDirect3DDevice2::GetStats", dv_GetStats }, { "IDirect3DDevice2::AddViewport", dv_AddViewport },
++        { "IDirect3DDevice2::DeleteViewport", dv_DeleteViewport }, { "IDirect3DDevice2::NextViewport", dv_NextViewport },
++        { "IDirect3DDevice2::EnumTextureFormats", dv2_EnumTextureFormats },
++        { "IDirect3DDevice2::BeginScene", dv_BeginScene }, { "IDirect3DDevice2::EndScene", dv_EndScene },
++        { "IDirect3DDevice2::GetDirect3D", dv2_GetDirect3D },
++        { "IDirect3DDevice2::SetCurrentViewport", dv_SetCurrentViewport },
++        { "IDirect3DDevice2::GetCurrentViewport", dv_GetCurrentViewport },
++        { "IDirect3DDevice2::SetRenderTarget", dv_SetRenderTarget },
++        { "IDirect3DDevice2::GetRenderTarget", dv_GetRenderTarget },
++        { "IDirect3DDevice2::Begin", dv2_Begin }, { "IDirect3DDevice2::BeginIndexed", dv_BeginIndexed },
++        { "IDirect3DDevice2::Vertex", dv_Vertex }, { "IDirect3DDevice2::Index", ok2 },
++        { "IDirect3DDevice2::End", dv_End },
++        { "IDirect3DDevice2::GetRenderState", dv_GetRenderState }, { "IDirect3DDevice2::SetRenderState", dv_SetRenderState },
++        { "IDirect3DDevice2::GetLightState", dv_GetLightState }, { "IDirect3DDevice2::SetLightState", ok3 },
++        { "IDirect3DDevice2::SetTransform", dv_SetTransform }, { "IDirect3DDevice2::GetTransform", dv_GetTransform },
++        { "IDirect3DDevice2::MultiplyTransform", dv_MultiplyTransform },
++        { "IDirect3DDevice2::DrawPrimitive", dv2_DrawPrimitive },
++        { "IDirect3DDevice2::DrawIndexedPrimitive", dv2_DrawIndexedPrimitive },
++        { "IDirect3DDevice2::SetClipStatus", ok2 }, { "IDirect3DDevice2::GetClipStatus", ok2 }, { 0, 0 } };
+     static const win32hle_shim vp[] = {
+         { "IDirect3DViewport3::QueryInterface", hle_com_QueryInterface }, { "IDirect3DViewport3::AddRef", hle_com_AddRef },
+         { "IDirect3DViewport3::Release", vp_Release }, { "IDirect3DViewport3::Initialize", ok2 },
+@@ -830,6 +938,10 @@ static void vtables(void) {
+         { "IDirect3DVertexBuffer::Unlock", ok1 }, { "IDirect3DVertexBuffer::ProcessVertices", ok1 },
+         { "IDirect3DVertexBuffer::GetVertexBufferDesc", vb_GetVertexBufferDesc },
+         { "IDirect3DVertexBuffer::Optimize", ok3 }, { 0, 0 } };
++    g_vt_d3d2 = hle_com_vtable(d2);
++    g_vt_dev2 = hle_com_vtable(dv2);
++    g_d3d2 = hle_com_new(g_vt_d3d2, 12);
++    MEM32(g_d3d2 + 4) = 0;
+     g_vt_d3d = hle_com_vtable(d3);
+     g_vt_dev = hle_com_vtable(dv);
+     g_vt_vp = hle_com_vtable(vp);
+@@ -844,8 +956,9 @@ static void vtables(void) {
+ uint32_t hle_d3d_query(const uint8_t *iid) {
+     uint32_t d1;
+     memcpy(&d1, iid, 4);
+-    if (d1 != 0xBB223240u) return 0;                     /* IDirect3D3 only */
++    if (d1 != 0xBB223240u && d1 != 0x6AAE1EC1u) return 0;   /* IDirect3D3 or IDirect3D2 */
+     vtables();
++    if (d1 == 0x6AAE1EC1u) { MEM32(g_d3d2 + 4)++; T("IDirect3D2 -> 0x%08X\n", g_d3d2); return g_d3d2; }
+     MEM32(g_d3d + 4)++;
+     T("IDirect3D3 -> 0x%08X\n", g_d3d);
+     return g_d3d;
+diff --git a/runtime/win32hle/ddraw.c b/runtime/win32hle/ddraw.c
+index 1186eab..4bc24f6 100644
+--- a/runtime/win32hle/ddraw.c
++++ b/runtime/win32hle/ddraw.c
+@@ -90,6 +90,9 @@ int hle_dd_flipping(void) { return g_flipping; }
+  * reads or writes any surface, TOUCH for each one it does. */
+ void (*hle_dd_access_hook)(void);
+ void (*hle_dd_sync_hook)(surf_t *s);
++int (*hle_dd_fill_hook)(surf_t *d, int l, int t, int r, int b, uint32_t value);
++uint8_t *(*hle_dd_getdc_hook)(surf_t *s);
++void (*hle_dd_releasedc_hook)(surf_t *s);
+ int (*hle_dd_blit_hook)(surf_t *d, int dl, int dt, int dr, int db, surf_t *s, int sl, int st, int sr, int sb,
+                         int keyed, uint32_t klo, uint32_t khi);
+ const uint8_t *(*hle_dd_frame_hook)(surf_t *primary);
+@@ -581,9 +584,14 @@ static void sf_Blt(void) {                               /* (this, dstRect, src,
+     uint32_t fl = A32(4), fx = A32(5);
+     int dl, dt, dr, db;
+     get_rect(A32(1), d, &dl, &dt, &dr, &db);
+-    if (fl & DDBLT_COLORFILL) {
+-        TOUCH(d);
+-        fill(d, dl, dt, dr, db, fx ? MEM32(fx + 80) : 0);
++    if (fl & (DDBLT_COLORFILL | 0x02000000u)) {          /* or DDBLT_DEPTHFILL: the same field, into a z-buffer */
++        static int once;
++        if ((fl & 0x02000000u) && !once++) fprintf(stderr, "[ddraw] depth fill 0x%X\n", fx ? MEM32(fx + 80) : 0);
++        uint32_t v = fx ? MEM32(fx + 80) : 0;
++        if (!(hle_dd_fill_hook && hle_dd_fill_hook(d, dl, dt, dr, db, v))) {
++            TOUCH(d);
++            fill(d, dl, dt, dr, db, v);
++        }
+         RET(DD_OK, 6);
+     }
+     if (!s) RET(DD_OK, 6);                               /* a raster op with no source: nothing to do here */
+@@ -690,7 +698,8 @@ static void sf_GetDC(void) {
+     ACCESS();
+     surf_t *s = S(A32(0));
+     TOUCH(s);
+-    if (A32(1)) MEM32(A32(1)) = hle_gdi_surface_dc(s->px, s->w, s->h, s->pitch, s->bpp);
++    uint8_t *px = hle_dd_getdc_hook ? hle_dd_getdc_hook(s) : NULL;
++    if (A32(1)) MEM32(A32(1)) = hle_gdi_surface_dc(px ? px : s->px, s->w, s->h, s->pitch, s->bpp);
+     RET(DD_OK, 2);
+ }
+ static void sf_GetOverlayPosition(void) { RET(DDERR_UNSUPPORTED, 3); }
+@@ -718,7 +727,12 @@ static void sf_Lock(void) {                              /* (this, rect, &desc,
+     s->locks++;
+     RET(DD_OK, 5);
+ }
+-static void sf_ReleaseDC(void) { hle_gdi_release_dc(A32(1)); mark(S(A32(0))); RET(DD_OK, 2); }
++static void sf_ReleaseDC(void) {
++    hle_gdi_release_dc(A32(1));
++    if (hle_dd_releasedc_hook) hle_dd_releasedc_hook(S(A32(0)));
++    mark(S(A32(0)));
++    RET(DD_OK, 2);
++}
+ static void sf_SetClipper(void) {
+     surf_t *s = S(A32(0));
+     if (A32(1)) MEM32(A32(1) + 4)++;
+diff --git a/runtime/win32hle/ddraw_int.h b/runtime/win32hle/ddraw_int.h
+index f7cf126..495aa3f 100644
+--- a/runtime/win32hle/ddraw_int.h
++++ b/runtime/win32hle/ddraw_int.h
+@@ -46,6 +46,12 @@ extern void (*hle_dd_sync_hook)(surf_t *s);
+ extern int (*hle_dd_blit_hook)(surf_t *d, int dl, int dt, int dr, int db, surf_t *s, int sl, int st, int sr, int sb,
+                                int keyed, uint32_t klo, uint32_t khi);
+ extern const uint8_t *(*hle_dd_frame_hook)(surf_t *primary);   /* NULL: the primary's own pixels */
++/* A colour or depth fill (returning 1 when it was done elsewhere); and the
++ * pixels GetDC should draw into in place of the surface's (NULL: its own),
++ * with the ReleaseDC that follows. */
++extern int (*hle_dd_fill_hook)(surf_t *d, int l, int t, int r, int b, uint32_t value);
++extern uint8_t *(*hle_dd_getdc_hook)(surf_t *s);
++extern void (*hle_dd_releasedc_hook)(surf_t *s);
+ /* Tell the presenter a surface changed (it shows the primary). */
+ void hle_dd_mark(surf_t *s);
+ 
+diff --git a/runtime/win32hle/dsound.c b/runtime/win32hle/dsound.c
+index 2756cb5..8983265 100644
+--- a/runtime/win32hle/dsound.c
++++ b/runtime/win32hle/dsound.c
+@@ -55,7 +55,7 @@ typedef struct {
+ static struct { float pos[3], front[3], top[3], rolloff, distf; } g_lis = { { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 }, 1, 1 };
+ 
+ static pthread_mutex_t g_mix = PTHREAD_MUTEX_INITIALIZER;
+-#define MAX_BUFS 256
++#define MAX_BUFS 2048
+ static dsbuf *g_buf[MAX_BUFS];
+ static SDL_AudioDeviceID g_dev;
+ static int g_audio_ok = -1;
+@@ -307,6 +307,16 @@ static int audio_open(void) {
+ }
+ #endif
+ 
++/* A host pausing the game (a settings screen) silences it without the buffers
++ * moving on. */
++void hle_dsound_pause(int paused) {
++#ifndef __EMSCRIPTEN__
++    if (g_dev) SDL_PauseAudioDevice(g_dev, paused);
++#else
++    (void)paused;
++#endif
++}
++
+ /* The play cursor, in bytes. The mixer reads a callback's worth at a time,
+  * but a sound card's cursor moves smoothly: between mixes it is moved on by
+  * the time since the last one, up to where that mix read to. A game that
+diff --git a/runtime/win32hle/gdidc.c b/runtime/win32hle/gdidc.c
+index db87df8..ee65f1b 100644
+--- a/runtime/win32hle/gdidc.c
++++ b/runtime/win32hle/gdidc.c
+@@ -207,6 +207,13 @@ const char *hle_font_file(const char *face, int bold, int italic) {
+     const char *family = "Liberation Sans", *style = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
+     if (!strncasecmp(face, "Times", 5) || !strcasecmp(face, "MS Serif") || !strcasecmp(face, "Georgia")) family = "Liberation Serif";
+     else if (!strncasecmp(face, "Courier", 7) || !strcasecmp(face, "Fixedsys") || !strcasecmp(face, "Terminal")) family = "Liberation Mono";
++    /* a host that carries its own Liberation files (Android) says where */
++    const char *own = getenv("HLE_FONTDIR");
++    if (own) {
++        snprintf(path, sizeof path, "%s/%s-%s.ttf", own, strstr(family, "Serif") ? "LiberationSerif" : strstr(family, "Mono") ? "LiberationMono" : "LiberationSans",
++                 bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular");
++        if (access(path, R_OK) == 0) return path;
++    }
+     char cmd[256];
+     snprintf(cmd, sizeof cmd, "fc-match -f '%%{file}' '%s:style=%s' 2>/dev/null", family, style);
+     FILE *p = popen(cmd, "r");
+@@ -437,6 +444,14 @@ static void g_DeleteObject(void) {
+     RET(hle_gdi_dib_delete(h) || 1, 1);
+ }
+ static void g_GetStockObject(void) { RET(stock((int)A32(0)), 1); }
++static void g_GetDIBColorTable(void) {                   /* (hdc, start, count, RGBQUADs): the selected DIB's */
++    dc_t *d = DC(A32(0));
++    uint32_t start = A32(1), n = A32(2);
++    if (!d || !d->ctab || d->bpp > 8 || start >= 256) RET(0, 4);
++    if (n > 256 - start) n = 256 - start;
++    memcpy(APTR(3), d->ctab + start, (size_t)n * 4);
++    RET(n, 4);
++}
+ static void g_SelectObject(void) {                       /* (hdc, obj) -> the previous of its kind */
+     dc_t *d = DC(A32(0));
+     uint32_t o = A32(1), old;
+@@ -894,7 +909,7 @@ const win32hle_shim win32hle_gdidc[] = {
+     { "SetPixel", g_SetPixel }, { "SetPixelV", g_SetPixel }, { "GetPixel", g_GetPixel },
+     { "MoveToEx", g_MoveToEx }, { "LineTo", g_LineTo }, { "BitBlt", g_BitBlt }, { "StretchBlt", g_StretchBlt },
+     { "CreateFontA", g_CreateFontA }, { "CreateFontIndirectA", g_CreateFontIndirectA },
+-    { "DeleteObject", g_DeleteObject }, { "GetStockObject", g_GetStockObject }, { "SelectObject", g_SelectObject },
++    { "DeleteObject", g_DeleteObject }, { "GetStockObject", g_GetStockObject }, { "SelectObject", g_SelectObject }, { "GetDIBColorTable", g_GetDIBColorTable },
+     { "SetDIBColorTable", g_SetDIBColorTable },
+     { "CreateScalableFontResourceA", g_CreateScalableFontResourceA }, { "AddFontResourceA", g_AddFontResourceA },
+     { "RemoveFontResourceA", g_RemoveFontResourceA },
+diff --git a/runtime/win32hle/screen.c b/runtime/win32hle/screen.c
+index ab79cda..ea849da 100644
+--- a/runtime/win32hle/screen.c
++++ b/runtime/win32hle/screen.c
+@@ -50,6 +50,8 @@ static uint32_t g_hold_until;                        /* hle_screen_hold: the hos
+ static int held(void) { return g_hold_until && (int32_t)(hle_ticks_ms() - g_hold_until) < 0; }
+ static int g_headless, g_fullscreen;
+ static SDL_Rect g_dst;                                   /* where the picture is in the window */
++int hle_screen_host_paced;                              /* the host times its own flips */
++volatile int hle_screen_top = -1;                        /* the picture's top edge, -1 = centred */
+ /* GL mode (hle_screen_gl set before hle_screen_open): the window is made for
+  * OpenGL (1) or Vulkan (2) and has no SDL renderer; a host's 3D layer (a Direct3D 8 on GL) draws
+  * into it and says where its picture is (hle_screen_gl_picture), so the
+@@ -388,6 +390,8 @@ static void present(int flip) {
+         g_dst.w = w * k, g_dst.h = h * k;
+     }
+     g_dst.x = (ww - g_dst.w) / 2, g_dst.y = (wh - g_dst.h) / 2;
++    if (hle_screen_top >= 0 && g_dst.h < wh)             /* a host with its own controls below the picture */
++        g_dst.y = hle_screen_top < wh - g_dst.h ? hle_screen_top : wh - g_dst.h;
+     {   /* a crop (hle_screen_crop_hook): that part fills the window, the rest of the picture past its edges */
+         int cx, cy, cw, ch;
+         if (hle_screen_crop_hook && hle_screen_crop_hook(w, h, &cx, &cy, &cw, &ch) && cw > 0 && ch > 0
+@@ -460,7 +464,7 @@ static void present(int flip) {
+         SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
+     }
+     if (g_menu_depth) menu_draw();
+-    if (flip) pace();
++    if (flip && !hle_screen_host_paced) pace();
+     SDL_RenderPresent(g_ren);
+     if (flip) g_paced_back = SDL_GetPerformanceCounter();
+     static int trace = -1;
+@@ -969,6 +973,20 @@ void hle_screen_present(void) {
+ }
+ 
+ static void present_gdi(void) { present(0); }
++static void primary_changed(void);
++
++/* GL mode asked for and the host's GL layer could not start: draw the usual
++ * way into the window already made. */
++int hle_screen_use_renderer(void) {
++    if (!g_win || g_ren) return g_ren ? 0 : -1;
++    g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_PRESENTVSYNC);
++    if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
++    if (!g_ren) { fprintf(stderr, "[screen] renderer: %s\n", SDL_GetError()); return -1; }
++    hle_screen_gl = 0;
++    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
++    hle_dd_primary_hook = primary_changed;
++    return 0;
++}
+ 
+ /* The guest moved the cursor (SetCursorPos): move the real one with it. */
+ static void warp(int x, int y) {

@@ -1,0 +1,52 @@
+# Builds your own app from your own copy of the game. See README.md.
+# It runs only in a private repository: the app it makes must not be public.
+name: Build the app
+on:
+  release:
+    types: [published]      # publishing a release with your disc image starts the build
+  workflow_dispatch:        # to run it again, on the release tagged "files"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TAG: ${{ github.event.release.tag_name || 'files' }}
+    steps:
+      - name: Stop unless this repository is private
+        if: ${{ !github.event.repository.private }}
+        run: |
+          echo "::error::This repository is public. Make your own PRIVATE copy with 'Use this template' (see README.md)."
+          exit 1
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install the tools
+        run: |
+          pip install capstone pefile
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-liberation
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "ndk;27.3.13750724" "build-tools;35.0.1" "platforms;android-35" > /dev/null
+      - name: Fetch your disc image from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/files"
+      - name: Build
+        run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/27.3.13750724"
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.1"
+          export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          sh ci_build.sh "$RUNNER_TEMP/files" "$RUNNER_TEMP/build"
+      - name: Put the app (and your signing key) in the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              "$RUNNER_TEMP/build/PacificWarriors.apk" "$RUNNER_TEMP/files/signing.keystore"

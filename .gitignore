@@ -1,0 +1,23 @@
+# Never commit game files, builds or signing keys.
+*.exe
+*.apk
+*.keystore
+*.jks
+*.dat
+*.DAT
+*.q
+*.Q
+*.lev
+*.scr
+*.avi
+*.mp4
+*.mp3
+*.wav
+*.bin
+*.cue
+*.iso
+game/
+music/
+gen/
+build/
+work/
