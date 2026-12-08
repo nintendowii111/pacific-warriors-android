@@ -1,4 +1,4 @@
-# Pacific Warriors on Android (unofficial)
+# Pacific Warriors on Android
 
 A fan-made port of the Windows game *Beyond Pearl Harbor: Pacific Warriors* to
 native Android. Not affiliated with or endorsed by the game's developers,
@@ -25,7 +25,7 @@ the game, and nothing else has to be gathered.
 1. **[Make your private copy](../../generate)** (or *Use this template*, *Create
    a new repository*). **Choose Private.** Do not use Fork: a fork of a public
    repository is public.
-2. In your new copy, **[add your disc](../../releases/new?tag=files)**: drag the
+2. In your new copy, create a new release and then **[add your disc](../../releases/new?tag=files)**: drag the
    `.cue` and `.bin` into the attachments box, wait until both have uploaded,
    and press **Publish release**.
 3. Wait. The build starts by itself; the **Actions** tab shows it.
