@@ -10,6 +10,8 @@ app. No program, data, music, movie or artwork from the game is included.
 **Do not share the APK you build.** It contains the whole game. Never put it, or
 your disc image, anywhere public.
 
+![Pacific Warriors on Android](./s-l640.jpg)
+
 ![Pacific Warriors on Android](./Screenshot_20261209-065104.png)
 
 ## Build it on GitHub (nothing to install)
